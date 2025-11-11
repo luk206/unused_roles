@@ -1,0 +1,95 @@
+name: IAM Role Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      approve_delete:
+        description: 'Approve deletion of inactive roles?'
+        required: true
+        default: 'false'
+
+env:
+  REGION: us-east-1
+  INACTIVITY_DAYS: 90
+  BACKUP_BUCKET: my-iam-backups
+
+jobs:
+  cleanup_roles:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Configure AWS CLI
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.REGION }}
+
+      - name: Identify inactive roles
+        id: inactive
+        run: |
+          python3 <<'EOF'
+          import boto3, datetime, json
+
+          iam = boto3.client('iam')
+          cloudtrail = boto3.client('cloudtrail')
+          cutoff = datetime.datetime.utcnow() - datetime.timedelta(days=int(${INACTIVITY_DAYS}))
+
+          roles = iam.list_roles()['Roles']
+          inactive_roles = []
+
+          for role in roles:
+              role_name = role['RoleName']
+              last_used = role.get('RoleLastUsed', {}).get('LastUsedDate', role['CreateDate'])
+              events = cloudtrail.lookup_events(
+                  LookupAttributes=[{'AttributeKey': 'ResourceName','AttributeValue': role_name}],
+                  StartTime=cutoff
+              )['Events']
+
+              if last_used < cutoff and len(events) == 0:
+                  inactive_roles.append(role_name)
+
+          print("::set-output name=roles::" + json.dumps(inactive_roles))
+          EOF
+
+      - name: Backup inactive roles
+        if: steps.inactive.outputs.roles != '[]'
+        run: |
+          python3 <<'EOF'
+          import boto3, json, os
+          import datetime
+          s3 = boto3.client('s3')
+          iam = boto3.client('iam')
+          roles = json.loads(os.environ['INACTIVE_ROLES'])
+          bucket = os.environ['BACKUP_BUCKET']
+
+          for role_name in roles:
+              role = iam.get_role(RoleName=role_name)['Role']
+              attached = iam.list_attached_role_policies(RoleName=role_name)['AttachedPolicies']
+              inline = iam.list_role_policies(RoleName=role_name)['PolicyNames']
+
+              backup = {"Role": role, "AttachedPolicies": attached, "InlinePolicies": inline}
+              key = f"iam-backup/{role_name}_{datetime.datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')}.json"
+              s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(backup))
+          EOF
+        env:
+          INACTIVE_ROLES: ${{ steps.inactive.outputs.roles }}
+          BACKUP_BUCKET: ${{ env.BACKUP_BUCKET }}
+
+      - name: Manual approval
+        if: steps.inactive.outputs.roles != '[]'
+        run: |
+          if [ "${{ github.event.inputs.approve_delete }}" != "true" ]; then
+            echo "Deletion not approved. Exiting."
+            exit 1
+          fi
+
+      - name: Delete inactive roles
+        if: steps.inactive.outputs.roles != '[]' && github.event.inputs.approve_delete == 'true'
+        run: |
+          for role in $(echo '${{ steps.inactive.outputs.roles }}' | jq -r '.[]'); do
+            echo "Deleting role: $role"
+            aws iam delete-role --role-name "$role"
+          done
